@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.11.1"
+VERSION = "5.12"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.12", "Find sedler der ligner: din originale seddel og den seddel du klikker på, vises nu ved siden af hinanden, så de er lette at sammenligne."),
     ("5.11.1", "Leverandør-listen i Søg i følgesedler viser kun hver leverandør én gang, selv om den er stavet med store og små bogstaver (fx BAUHAUS og Bauhaus)."),
     ("5.11", "Højreklik på en seddel i Søg i følgesedler og vælg 'Find sedler der ligner': programmet sammenligner teksten med alle dine andre sedler, viser de 20 der ligner mest og gætter på leverandøren – godt til sedler hvor man ikke ved hvem de er fra."),
     ("5.10.1", "I fanen 'Sidste nye sedler' kan de 20 sedler nu sorteres efter dato, leverandør, sag osv. uden at man hopper tilbage til 'Alle sedler'. Klik på 'Kom ind' for at sortere efter nyeste igen."),
@@ -3113,6 +3114,12 @@ class FoelgeSoeg(tk.Toplevel):
 
         ramme = ttk.Frame(self, padding=(12, 10))
         ramme.pack(side="left", fill="both", expand=True)
+        self.liste_ramme = ramme
+        # originalen ved 'Find sedler der ligner' – vises ved siden af den valgte seddel
+        self.original = ZoomBillede(self)
+        self.original.configure(width=440)
+        self.original.pack_propagate(False)
+        self._original_vist = None
         kol = ("lig", "tilf", "lev", "dato", "sag", "side", "fil")
         self.liste = ttk.Treeview(ramme, columns=kol, show="headings", selectmode="browse")
         self.overskrifter = {"lig": "Ligner", "tilf": "Kom ind", "lev": "Leverandør", "dato": "Dato", "sag": "Sag",
@@ -3371,6 +3378,7 @@ class FoelgeSoeg(tk.Toplevel):
 
     def vis_lignende(self):
         rel0, side0, tekst0, navn0 = self.lignende_maal
+        self.vis_original(True)
         self.liste.configure(displaycolumns=("lig", "lev", "dato", "sag", "side", "fil"))
         for k, t in self.overskrifter.items():
             self.liste.heading(k, text=t + "  \u25bc" if k == "lig" else t)
@@ -3414,6 +3422,7 @@ class FoelgeSoeg(tk.Toplevel):
         if self.fane == "lignende" and self.lignende_maal:
             self.vis_lignende()
             return
+        self.vis_original(False)
         self.lev_pæn = lev_navne((p.get("lev") for _, p in self.poster()), self.app.ind.get("leverandoerer", []))
         levs = sorted(self.lev_pæn.values(), key=str.casefold)
         self.lev_boks.config(values=["Alle"] + levs)
@@ -3543,6 +3552,46 @@ class FoelgeSoeg(tk.Toplevel):
         s = self.liste.selection()
         return self.rækker.get(s[0]) if s else None
 
+    def side_billede(self, rel, side_nr):
+        sti = os.path.join(self.rod, rel)
+        if sti.lower().endswith(".pdf"):
+            import pypdfium2 as pdfium
+            with open(sti, "rb") as f:
+                pdf = pdfium.PdfDocument(f.read())
+            side = pdf[min(side_nr, len(pdf)) - 1]
+            img = side.render(scale=200 / 72).to_pil().convert("RGB")   # skarp nok til at zoome
+            pdf.close()
+            return img
+        with Image.open(sti) as im:
+            img = ImageOps.exif_transpose(im).convert("RGB")
+        img.thumbnail((2600, 2600))
+        return img
+
+    def vis_original(self, vis):
+        """Viser/skjuler originalen ved siden af den valgte seddel."""
+        if not vis:
+            if self.original.winfo_ismapped():
+                self.original.pack_forget()
+                self.visning.configure(width=520)
+            self._original_vist = None
+            return
+        if not self.original.winfo_ismapped():
+            self.visning.configure(width=440)
+            self.original.pack(side="right", fill="both", before=self.liste_ramme)
+            sw = self.winfo_screenwidth()           # gør vinduet bredere, så listen ikke bliver klemt
+            if self.winfo_width() < min(1700, sw - 60):
+                self.geometry(f"{min(1700, sw - 60)}x{self.winfo_height()}")
+        rel0, side0, _, navn0 = self.lignende_maal
+        if self._original_vist == (rel0, side0):
+            return
+        self._original_vist = (rel0, side0)
+        try:
+            img = self.side_billede(rel0, side0)
+        except Exception as e:
+            self.original.saet(None, f"Originalen kan ikke vises:\n{e}")
+            return
+        self.original.saet(img, f"ORIGINAL  ·  {navn0}  ·  side {side0}")
+
     def vis_side(self):
         v = self.valgt()
         if not v:
@@ -3553,23 +3602,13 @@ class FoelgeSoeg(tk.Toplevel):
         if self._vist == (rel, p["side"]):
             return
         self._vist = (rel, p["side"])
-        sti = os.path.join(self.rod, rel)
         try:
-            if sti.lower().endswith(".pdf"):
-                import pypdfium2 as pdfium
-                with open(sti, "rb") as f:
-                    pdf = pdfium.PdfDocument(f.read())
-                side = pdf[min(p["side"], len(pdf)) - 1]
-                img = side.render(scale=200 / 72).to_pil().convert("RGB")   # skarp nok til at zoome
-                pdf.close()
-            else:
-                with Image.open(sti) as im:
-                    img = ImageOps.exif_transpose(im).convert("RGB")
-                img.thumbnail((2600, 2600))
+            img = self.side_billede(rel, p["side"])
         except Exception as e:
             self.visning.saet(None, f"Kan ikke vises:\n{e}")
             return
-        self.visning.saet(img, f"Side {p['side']}  ·  {p.get('lev') or '?'} {p.get('dato') or ''}")
+        forklaring = "LIGNER  ·  " if self.fane == "lignende" else ""
+        self.visning.saet(img, f"{forklaring}Side {p['side']}  ·  {p.get('lev') or '?'} {p.get('dato') or ''}")
 
     def ret(self):
         v = self.valgt()
