@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.11"
+VERSION = "5.11.1"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.11.1", "Leverandør-listen i Søg i følgesedler viser kun hver leverandør én gang, selv om den er stavet med store og små bogstaver (fx BAUHAUS og Bauhaus)."),
     ("5.11", "Højreklik på en seddel i Søg i følgesedler og vælg 'Find sedler der ligner': programmet sammenligner teksten med alle dine andre sedler, viser de 20 der ligner mest og gætter på leverandøren – godt til sedler hvor man ikke ved hvem de er fra."),
     ("5.10.1", "I fanen 'Sidste nye sedler' kan de 20 sedler nu sorteres efter dato, leverandør, sag osv. uden at man hopper tilbage til 'Alle sedler'. Klik på 'Kom ind' for at sortere efter nyeste igen."),
     ("5.10", "Højreklik på en seddel i Søg i følgesedler (både Alle sedler og Sidste nye sedler) og vælg 'Slet seddel': sedlens sider trækkes ud af PDF-filen. De slettede sider lægges i papirkurven som en lille PDF, så det kan fortrydes."),
@@ -2855,6 +2856,27 @@ def lignende_sedler(maal_tekst, kandidater, antal=20):
     return ud[:antal]
 
 
+def lev_noegle(navn):
+    """'BAUHAUS', 'Bauhaus ' og 'bauhaus' er den samme leverandør."""
+    return " ".join((navn or "").split()).casefold()
+
+
+def lev_navne(navne, kendte=()):
+    """Én pæn stavemåde pr. leverandør: den fra leverandør-listen, ellers den der bruges mest."""
+    from collections import Counter
+    kendt = {lev_noegle(k.get("navn") if isinstance(k, dict) else k): (k.get("navn") if isinstance(k, dict) else k)
+             for k in kendte}
+    taelt = {}
+    for n in navne:
+        n = " ".join((n or "").split())
+        if n:
+            taelt.setdefault(lev_noegle(n), Counter())[n] += 1
+    ud = {}
+    for noegle, c in taelt.items():
+        ud[noegle] = kendt.get(noegle) or max(c, key=lambda x: (c[x], not x.isupper(), x))
+    return ud
+
+
 def slet_seddel(rod, d, rel, post):
     """Trækker én seddels sider ud af filen og retter registret. De slettede sider gemmes
     som en lille PDF i papirkurven, så det kan fortrydes. Returnerer stien til papirkurv-filen."""
@@ -3371,6 +3393,7 @@ class FoelgeSoeg(tk.Toplevel):
                                                               p.get("dato") or "?", p.get("sag") or "–", side, rel))
             lev = (p.get("lev") or "").strip()
             if i < 10 and lev and not lev.lower().startswith("ukendt"):
+                lev = getattr(self, "lev_pæn", {}).get(lev_noegle(lev), lev)
                 stemmer[lev] = stemmer.get(lev, 0) + score
         if not fund:
             self.visning.saet(None, "Ingen sedler ligner")
@@ -3391,7 +3414,8 @@ class FoelgeSoeg(tk.Toplevel):
         if self.fane == "lignende" and self.lignende_maal:
             self.vis_lignende()
             return
-        levs = sorted({p.get("lev") for _, p in self.poster() if p.get("lev")}, key=str.lower)
+        self.lev_pæn = lev_navne((p.get("lev") for _, p in self.poster()), self.app.ind.get("leverandoerer", []))
+        levs = sorted(self.lev_pæn.values(), key=str.casefold)
         self.lev_boks.config(values=["Alle"] + levs)
         aar = sorted({str(d.year) for d in (self.dato_for(r, p) for r, p in self.poster()) if d}, reverse=True)
         self.aar_boks.config(values=["Alle"] + aar)
@@ -3399,7 +3423,7 @@ class FoelgeSoeg(tk.Toplevel):
         valgt_lev, valgt_aar, valgt_md = self.lev.get(), self.aar.get(), self.maaned.get()
         rækker = []
         for rel, p in self.poster():
-            if valgt_lev != "Alle" and (p.get("lev") or "").lower() != valgt_lev.lower():
+            if valgt_lev != "Alle" and lev_noegle(p.get("lev")) != lev_noegle(valgt_lev):
                 continue
             if valgt_aar != "Alle" or valgt_md != "Alle":
                 d = self.dato_for(rel, p)
@@ -3448,7 +3472,8 @@ class FoelgeSoeg(tk.Toplevel):
             self.rækker[iid] = (rel, p)
             tilf = p.get("tilfoejet")
             tilf = datetime.datetime.fromtimestamp(tilf).strftime("%d-%m %H:%M") if tilf else ""
-            self.liste.insert("", "end", iid=iid, values=("", tilf, p.get("lev") or "?", p.get("dato") or "?",
+            self.liste.insert("", "end", iid=iid, values=("", tilf, self.lev_pæn.get(lev_noegle(p.get("lev")))
+                                                          or p.get("lev") or "?", p.get("dato") or "?",
                                                           p.get("sag") or "–", side, rel))
         if nye:
             self.status.config(text=f"De {len(rækker)} sedler der senest er kommet ind i arkivet – nyeste øverst.",
