@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.8"
+VERSION = "5.9"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.9", "Ny fane 'Sidste nye sedler' i Søg i følgesedler: viser de 20 sedler, der senest er kommet ind i arkivet. Menuen Følgesedler har også 'Sidste nye sedler…'."),
     ("5.8", "Følgeseddel-registret opdateres nu automatisk i baggrunden, når programmet åbnes, og derefter hvert kvarter. Knappen 'Opdatér register' virker stadig."),
     ("5.7", "Ny knap 'Opdater' i menulinjen: programmet henter selv den nyeste version fra GitHub, viser hvad der er nyt og genstarter. Ved opstart tjekkes der én gang om dagen, om der er en ny version."),
     ("5.6", "Følgesedler med sagsnummer ligger nu direkte i måneden: År › måned › Sag 12345.pdf – ingen ekstra 'Sag 12345'-mappe. Gamle Sag-mapper flyttes automatisk op, og de tomme mapper slettes."),
@@ -2305,7 +2306,26 @@ def saet_bogmaerker(sti, poster):
         log_fejl(f"Bogmærker i {sti}: {e}")
 
 
+def seddel_noegle(p):
+    """Genkender den samme seddel, når en sags-PDF læses igen (fx når en ny side lægges bagerst)."""
+    t = re.sub(r"\s+", " ", p.get("tekst") or "").strip()[:300]
+    return t or ("", p.get("lev") or "", p.get("dato") or "")
+
+
 def registrer_fil(rod, d, sti, poster):
+    # husk hvornår hver seddel kom ind i arkivet (til fanen 'Sidste nye sedler')
+    gammel = d["filer"].get(rel_sti(rod, sti))
+    gamle = {seddel_noegle(p): p.get("tilfoejet") for p in (gammel or {}).get("poster", [])}
+    nu = time.time()
+    for p in poster:
+        if p.get("tilfoejet"):
+            continue
+        k = seddel_noegle(p)
+        if k in gamle:
+            if gamle[k]:
+                p["tilfoejet"] = gamle[k]
+        else:
+            p["tilfoejet"] = nu
     saet_bogmaerker(sti, poster)
     try:
         mtime = os.stat(sti).st_mtime
@@ -2870,7 +2890,12 @@ def opdater_register_baggrund(rod, levs, ign, cifre, stop=lambda: False):
             break
         try:
             poster = analyser_fil(sti, levs, ign, cifre, sag_fra_mappenavn(sti))
-            registrer_fil(rod, nye, sti, poster)
+            tmp = {"filer": {}}
+            gl = d["filer"].get(rel_sti(rod, sti))
+            if gl:
+                tmp["filer"][rel_sti(rod, sti)] = gl
+            registrer_fil(rod, tmp, sti, poster)
+            nye["filer"].update(tmp["filer"])
         except Exception as e:
             log_fejl(f"Auto-register {sti}: {e}")
     # flet ind i det nyeste register (andre vinduer kan have gemt imens)
@@ -2896,9 +2921,12 @@ def opdater_register_baggrund(rod, levs, ign, cifre, stop=lambda: False):
 class FoelgeSoeg(tk.Toplevel):
     """Søg i følgesedlerne – også de enkelte sedler inde i en samlet sags-PDF."""
 
-    def __init__(self, app, rod):
+    ANTAL_NYE = 20
+
+    def __init__(self, app, rod, fane="alle"):
         super().__init__(app)
         self.app, self.rod = app, rod
+        self.fane = fane
         app.foelge_soeg_vinduer = [v for v in getattr(app, "foelge_soeg_vinduer", []) if v.winfo_exists()] + [self]
         F = FARVE
         self.configure(bg=F["bg"])
@@ -2924,6 +2952,17 @@ class FoelgeSoeg(tk.Toplevel):
             self.udfyldt = 0
             log_fejl(f"Reparer datoer: {e}")
         self.stop = False
+
+        # faner øverst
+        fanebar = tk.Frame(self, bg=F["header"])
+        fanebar.pack(fill="x")
+        self.fane_knapper = {}
+        for noegle, tekst in (("alle", "Alle sedler"), ("nye", f"Sidste nye sedler ({self.ANTAL_NYE})")):
+            k = tk.Label(fanebar, text=tekst, font=(SKRIFT, 11, "bold"), padx=18, pady=8, cursor="hand2")
+            k.pack(side="left")
+            k.bind("<Button-1>", lambda e, n=noegle: self.vaelg_fane(n))
+            self.fane_knapper[noegle] = k
+        self.farv_faner()
 
         top = ttk.Frame(self, style="Panel.TFrame", padding=(18, 12))
         top.pack(fill="x")
@@ -2967,11 +3006,14 @@ class FoelgeSoeg(tk.Toplevel):
 
         ramme = ttk.Frame(self, padding=(12, 10))
         ramme.pack(side="left", fill="both", expand=True)
-        kol = ("lev", "dato", "sag", "side", "fil")
+        kol = ("tilf", "lev", "dato", "sag", "side", "fil")
         self.liste = ttk.Treeview(ramme, columns=kol, show="headings", selectmode="browse")
-        self.overskrifter = {"lev": "Leverandør", "dato": "Dato", "sag": "Sag", "side": "Side", "fil": "Fil"}
+        self.overskrifter = {"tilf": "Kom ind", "lev": "Leverandør", "dato": "Dato", "sag": "Sag",
+                             "side": "Side", "fil": "Fil"}
         self.sortering = (app.ind.get("soeg_sortering", "dato"), app.ind.get("soeg_faldende", True))
-        for k, b in (("lev", 170), ("dato", 95), ("sag", 75), ("side", 60), ("fil", 330)):
+        if self.sortering[0] == "tilf":
+            self.sortering = ("dato", True)
+        for k, b in (("tilf", 120), ("lev", 170), ("dato", 95), ("sag", 75), ("side", 60), ("fil", 330)):
             self.liste.heading(k, text=self.overskrifter[k], command=lambda k=k: self.sorter_efter(k))
             self.liste.column(k, width=b, anchor="w", stretch=(k == "fil"))
         stil = ttk.Style(self)
@@ -3165,6 +3207,30 @@ class FoelgeSoeg(tk.Toplevel):
             for p in info.get("poster", []):
                 yield rel, p
 
+    def farv_faner(self):
+        F = FARVE
+        for n, k in self.fane_knapper.items():
+            if n == self.fane:
+                k.config(bg=F["bg"], fg=F["tekst"])
+            else:
+                k.config(bg=F["header"], fg=F["header_tekst"])
+
+    def vaelg_fane(self, fane):
+        if fane == self.fane:
+            return
+        self.fane = fane
+        self.farv_faner()
+        self.vis_resultater()
+
+    def nyhedsnoegle(self, r):
+        """Senest tilføjede først. Gamle sedler uden tidspunkt: filens ændringstid og sidetal."""
+        rel, p = r
+        try:
+            mtime = os.path.getmtime(os.path.join(self.rod, rel))
+        except OSError:
+            mtime = self.d["filer"].get(rel, {}).get("mtime", 0)
+        return (p.get("tilfoejet") or 0, mtime, p.get("side", 0))
+
     def vis_resultater(self):
         levs = sorted({p.get("lev") for _, p in self.poster() if p.get("lev")}, key=str.lower)
         self.lev_boks.config(values=["Alle"] + levs)
@@ -3197,6 +3263,12 @@ class FoelgeSoeg(tk.Toplevel):
         med.sort(key=self.sorteringsnoegle, reverse=self.sortering[1])
         uden.sort(key=lambda r: (laes_dato_felt(r[1].get("dato", "")) or datetime.date.min, r[0]), reverse=True)
         rækker = med + uden
+        nye = self.fane == "nye"
+        if nye:
+            rækker = sorted(rækker, key=self.nyhedsnoegle, reverse=True)[:self.ANTAL_NYE]
+            self.liste.configure(displaycolumns=("tilf", "lev", "dato", "sag", "side", "fil"))
+        else:
+            self.liste.configure(displaycolumns=("lev", "dato", "sag", "side", "fil"))
         self.vis_pile()
         self.liste.delete(*self.liste.get_children())
         self.rækker = {}
@@ -3205,9 +3277,14 @@ class FoelgeSoeg(tk.Toplevel):
             side = str(p["side"]) if p.get("sider", 1) == 1 else f"{p['side']}-{p['side'] + p['sider'] - 1}"
             iid = str(i)
             self.rækker[iid] = (rel, p)
-            self.liste.insert("", "end", iid=iid, values=(p.get("lev") or "?", p.get("dato") or "?",
+            tilf = p.get("tilfoejet")
+            tilf = datetime.datetime.fromtimestamp(tilf).strftime("%d-%m %H:%M") if tilf else ""
+            self.liste.insert("", "end", iid=iid, values=(tilf, p.get("lev") or "?", p.get("dato") or "?",
                                                           p.get("sag") or "–", side, rel))
-        if not str(self.status.cget("text")).startswith(("Læser", "Registret")) or ord_:
+        if nye:
+            self.status.config(text=f"De {len(rækker)} sedler der senest er kommet ind i arkivet – nyeste øverst.",
+                               foreground=FARVE["daempet"])
+        elif not str(self.status.cget("text")).startswith(("Læser", "Registret")) or ord_:
             self.status.config(text=f"{len(rækker)} følgeseddel/-sedler fundet.", foreground=FARVE["daempet"])
         if rækker:
             self.liste.selection_set("0")
@@ -3216,6 +3293,10 @@ class FoelgeSoeg(tk.Toplevel):
 
     def sorter_efter(self, kol):
         """Klik på en overskrift: sortér efter den – klik igen for at vende retningen."""
+        if kol == "tilf":
+            return
+        if self.fane == "nye":
+            self.vaelg_fane("alle")
         gammel, faldende = self.sortering
         self.sortering = (kol, not faldende) if kol == gammel else (kol, kol == "dato")
         self.app.ind["soeg_sortering"], self.app.ind["soeg_faldende"] = self.sortering
@@ -3223,7 +3304,7 @@ class FoelgeSoeg(tk.Toplevel):
         self.vis_resultater()
 
     def vis_pile(self):
-        kol, faldende = self.sortering
+        kol, faldende = ("tilf", True) if self.fane == "nye" else self.sortering
         for k, t in self.overskrifter.items():
             self.liste.heading(k, text=t + ("  \u25bc" if faldende else "  \u25b2") if k == kol else t)
 
@@ -5513,6 +5594,7 @@ class App(tk.Tk):
         fm2.add_command(label="Leverandører…", command=self.administrer_leverandoerer)
         fm2.add_separator()
         fm2.add_command(label="Søg i følgesedler…", command=self.soeg_foelgesedler)
+        fm2.add_command(label="Sidste nye sedler…", command=lambda: self.soeg_foelgesedler("nye"))
         menulinje.add_cascade(label="Følgesedler", menu=fm2)
         am = tk.Menu(menulinje, tearoff=0)
         am.add_command(label="Søg i arkivet…", command=self.soeg_arkiv)
@@ -6598,10 +6680,10 @@ class App(tk.Tk):
         if rod:
             ArkivSoeg(self, rod)
 
-    def soeg_foelgesedler(self):
+    def soeg_foelgesedler(self, fane="alle"):
         rod = self.foelge_maal()
         if rod:
-            FoelgeSoeg(self, rod)
+            FoelgeSoeg(self, rod, fane)
 
     def administrer_leverandoerer(self):
         vin = tk.Toplevel(self)
