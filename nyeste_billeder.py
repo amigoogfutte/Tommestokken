@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.12"
+VERSION = "5.12.1"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.12.1", "Opdater henter nu altid den allernyeste version: programmet spørger GitHub om den seneste ændring først, så en gammel kopi i GitHubs cache ikke kan snyde (før kunne den sige 'du har den nyeste' i op til 5 minutter efter en ny version)."),
     ("5.12", "Find sedler der ligner: din originale seddel og den seddel du klikker på, vises nu ved siden af hinanden, så de er lette at sammenligne."),
     ("5.11.1", "Leverandør-listen i Søg i følgesedler viser kun hver leverandør én gang, selv om den er stavet med store og små bogstaver (fx BAUHAUS og Bauhaus)."),
     ("5.11", "Højreklik på en seddel i Søg i følgesedler og vælg 'Find sedler der ligner': programmet sammenligner teksten med alle dine andre sedler, viser de 20 der ligner mest og gætter på leverandøren – godt til sedler hvor man ikke ved hvem de er fra."),
@@ -5486,10 +5487,20 @@ def version_tal(v):
 def hent_ny_version(timeout=15):
     """Henter programfilen fra GitHub. Returnerer (version, kildetekst, nye punkter i versionshistorikken)."""
     import urllib.request
-    url = (f"https://raw.githubusercontent.com/{OPDATER_REPO}/{OPDATER_GREN}/{OPDATER_FIL}"
+    hoved = {"User-Agent": f"Sagsarkiv-Tommestokken/{VERSION}", "Cache-Control": "no-cache"}
+    gren = OPDATER_GREN
+    try:   # find den seneste ændring – raw-filen for netop den kan ikke være en gammel kopi i cachen
+        api = urllib.request.Request(f"https://api.github.com/repos/{OPDATER_REPO}/commits/{OPDATER_GREN}",
+                                     headers=dict(hoved, Accept="application/vnd.github.sha"))
+        with urllib.request.urlopen(api, timeout=timeout) as svar:
+            sha = svar.read().decode("ascii", "ignore").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            gren = sha
+    except Exception:
+        pass                                      # fx for mange opslag – brug grenen som før
+    url = (f"https://raw.githubusercontent.com/{OPDATER_REPO}/{gren}/{OPDATER_FIL}"
            f"?t={int(time.time())}")              # undgå en gammel kopi i cachen
-    req = urllib.request.Request(url, headers={"User-Agent": f"Sagsarkiv-Tommestokken/{VERSION}",
-                                               "Cache-Control": "no-cache"})
+    req = urllib.request.Request(url, headers=hoved)
     with urllib.request.urlopen(req, timeout=timeout) as svar:
         data = svar.read()
     tekst = data.decode("utf-8-sig")
