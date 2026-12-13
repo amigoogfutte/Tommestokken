@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.9"
+VERSION = "5.10"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.10", "Højreklik på en seddel i Søg i følgesedler (både Alle sedler og Sidste nye sedler) og vælg 'Slet seddel': sedlens sider trækkes ud af PDF-filen. De slettede sider lægges i papirkurven som en lille PDF, så det kan fortrydes."),
     ("5.9", "Ny fane 'Sidste nye sedler' i Søg i følgesedler: viser de 20 sedler, der senest er kommet ind i arkivet. Menuen Følgesedler har også 'Sidste nye sedler…'."),
     ("5.8", "Følgeseddel-registret opdateres nu automatisk i baggrunden, når programmet åbnes, og derefter hvert kvarter. Knappen 'Opdatér register' virker stadig."),
     ("5.7", "Ny knap 'Opdater' i menulinjen: programmet henter selv den nyeste version fra GitHub, viser hvad der er nyt og genstarter. Ved opstart tjekkes der én gang om dagen, om der er en ny version."),
@@ -2814,6 +2815,45 @@ def ret_seddel(rod, d, rel, gammel, ny, maal):
         ryd_tomme_op(os.path.dirname(kilde), rod)     # tom Sag-mappe, måned og år slettes
 
 
+def slet_seddel(rod, d, rel, post):
+    """Trækker én seddels sider ud af filen og retter registret. De slettede sider gemmes
+    som en lille PDF i papirkurven, så det kan fortrydes. Returnerer stien til papirkurv-filen."""
+    kilde = os.path.join(rod, rel)
+    info = d["filer"][rel]
+    poster = info["poster"]
+    idx = next(i for i, p in enumerate(poster) if p is post)
+    n = antal_sider(kilde)
+    sider0 = [i for i in range(post["side"] - 1, post["side"] - 1 + post.get("sider", 1)) if i < n]
+    if kilde.lower().endswith(".pdf") and n > len(sider0):
+        # gem de slettede sider som en egen PDF ved siden af og læg den i papirkurven
+        navn = " ".join(x for x in ("Slettet seddel", post.get("lev") or "", post.get("dato") or "") if x)
+        navn = re.sub(r'[\\/:*?"<>|]', "-", navn)
+        base = os.path.join(os.path.dirname(kilde), f"{navn} fra {os.path.splitext(os.path.basename(kilde))[0]}")
+        kopi, k = base + ".pdf", 2
+        while os.path.exists(kopi):
+            kopi, k = f"{base} ({k}).pdf", k + 1
+        with open(kopi, "wb") as f:
+            f.write(pdf_fra_sider(kilde, sider0))
+        if not til_papirkurv(kopi):
+            os.remove(kopi)
+            raise RuntimeError("De slettede sider kunne ikke lægges i papirkurven – intet er slettet.")
+        tilbage = fjern_sider(kilde, sider0)
+        fra, antal = sider0[0] + 1, len(sider0)
+        rest = []
+        for i, p in enumerate(poster):
+            if i == idx:
+                continue
+            rest.append(dict(p, side=p["side"] - antal) if p["side"] > fra else p)
+        registrer_fil(rod, d, kilde, ryd_poster(rest, tilbage))
+        return kopi
+    # sedlen er hele filen -> filen i papirkurven
+    if not til_papirkurv(kilde):
+        raise RuntimeError("Filen kunne ikke lægges i papirkurven – intet er slettet.")
+    d["filer"].pop(rel, None)
+    ryd_tomme_op(os.path.dirname(kilde), rod)
+    return kilde
+
+
 def reparer_datoer(rod, d, laes_igen=False, fremskridt=None):
     """Udfylder manglende datoer i registret – fra sedlens gemte tekst, fra filnavnet,
     og (laes_igen=True) ved at læse siden igen, hvis der ikke er gemt tekst.
@@ -3026,6 +3066,8 @@ class FoelgeSoeg(tk.Toplevel):
         self.liste.bind("<<TreeviewSelect>>", lambda e: self.vis_side())
         self.liste.bind("<Double-1>", lambda e: self.ret())
         self.liste.bind("<F2>", lambda e: self.ret())
+        self.liste.bind("<Button-3>", self.hoejreklik)
+        self.liste.bind("<Delete>", lambda e: self.slet())
 
         self.soeg.trace_add("write", lambda *a: self.vis_resultater())
         for w in top.winfo_children():
@@ -3388,6 +3430,62 @@ class FoelgeSoeg(tk.Toplevel):
         v = self.valgt()
         if v:
             subprocess.Popen(["explorer", "/select,", os.path.normpath(os.path.join(self.rod, v[0]))])
+
+    def hoejreklik(self, e):
+        iid = self.liste.identify_row(e.y)
+        if not iid:
+            return
+        self.liste.selection_set(iid)
+        self.liste.focus(iid)
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="Åbn PDF", command=self.aabn)
+        m.add_command(label="✎  Ret seddel…", command=self.ret)
+        m.add_command(label="Vis i mappe", command=self.vis_i_mappe)
+        m.add_separator()
+        m.add_command(label="🗑  Slet seddel…", command=self.slet)
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def slet(self):
+        v = self.valgt()
+        if not v:
+            return
+        rel, p = v
+        sti = os.path.join(self.rod, rel)
+        n = antal_sider(sti) if os.path.exists(sti) else 0
+        sider = p.get("sider", 1)
+        hvad = " ".join(x for x in (p.get("lev") or "Ukendt leverandør", p.get("dato") or "") if x)
+        sidetekst = f"side {p['side']}" if sider == 1 else f"side {p['side']}-{p['side'] + sider - 1}"
+        if n > sider and rel.lower().endswith(".pdf"):
+            besked = (f"Slet sedlen '{hvad}'?\n\n{sidetekst} trækkes ud af\n{rel}\n\n"
+                      f"Resten af PDF'en ({n - sider} side(r)) bliver liggende. "
+                      "De slettede sider lægges i papirkurven, så det kan fortrydes.")
+        else:
+            besked = (f"Slet sedlen '{hvad}'?\n\nSedlen er hele filen, så filen\n{rel}\n"
+                      "lægges i papirkurven.")
+        if not messagebox.askyesno("Slet seddel", besked, icon="warning", default="no", parent=self):
+            return
+        if not REGISTER_LAAS.acquire(blocking=False):
+            messagebox.showinfo("Vent lidt", "Registret bliver opdateret i baggrunden lige nu. "
+                                "Prøv igen om et øjeblik.", parent=self)
+            return
+        try:
+            self.config(cursor="watch")
+            self.update()
+            slet_seddel(self.rod, self.d, rel, p)
+            gem_indeks(self.rod, self.d)
+        except Exception as e:
+            log_fejl(f"Slet seddel {rel}: {e}")
+            messagebox.showerror("Slet seddel", f"Sedlen kunne ikke slettes:\n{e}", parent=self)
+            return
+        finally:
+            self.config(cursor="")
+            REGISTER_LAAS.release()
+        self.vis_resultater()
+        self.status.config(text=f"✓ Sedlen '{hvad}' er slettet fra {os.path.basename(rel)} "
+                                "(ligger i papirkurven).", foreground="#047857")
 
 
 class Foelgesedler(tk.Toplevel):
