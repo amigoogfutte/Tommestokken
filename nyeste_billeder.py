@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.10"
+VERSION = "5.10.1"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.10.1", "I fanen 'Sidste nye sedler' kan de 20 sedler nu sorteres efter dato, leverandør, sag osv. uden at man hopper tilbage til 'Alle sedler'. Klik på 'Kom ind' for at sortere efter nyeste igen."),
     ("5.10", "Højreklik på en seddel i Søg i følgesedler (både Alle sedler og Sidste nye sedler) og vælg 'Slet seddel': sedlens sider trækkes ud af PDF-filen. De slettede sider lægges i papirkurven som en lille PDF, så det kan fortrydes."),
     ("5.9", "Ny fane 'Sidste nye sedler' i Søg i følgesedler: viser de 20 sedler, der senest er kommet ind i arkivet. Menuen Følgesedler har også 'Sidste nye sedler…'."),
     ("5.8", "Følgeseddel-registret opdateres nu automatisk i baggrunden, når programmet åbnes, og derefter hvert kvarter. Knappen 'Opdatér register' virker stadig."),
@@ -2967,6 +2968,7 @@ class FoelgeSoeg(tk.Toplevel):
         super().__init__(app)
         self.app, self.rod = app, rod
         self.fane = fane
+        self.nye_sortering = ("tilf", True)      # egen sortering i fanen 'Sidste nye sedler'
         app.foelge_soeg_vinduer = [v for v in getattr(app, "foelge_soeg_vinduer", []) if v.winfo_exists()] + [self]
         F = FARVE
         self.configure(bg=F["bg"])
@@ -3308,6 +3310,16 @@ class FoelgeSoeg(tk.Toplevel):
         nye = self.fane == "nye"
         if nye:
             rækker = sorted(rækker, key=self.nyhedsnoegle, reverse=True)[:self.ANTAL_NYE]
+            nkol, nfald = self.nye_sortering
+            if nkol == "tilf":
+                rækker.sort(key=self.nyhedsnoegle, reverse=nfald)
+            else:
+                felt = {"lev": "lev", "sag": "sag", "dato": "dato"}.get(nkol)
+                med = [r for r in rækker if not felt or r[1].get(felt)]
+                uden = [r for r in rækker if felt and not r[1].get(felt)]
+                med.sort(key=lambda r: self.sorteringsnoegle(r, nkol), reverse=nfald)
+                uden.sort(key=self.nyhedsnoegle, reverse=True)
+                rækker = med + uden
             self.liste.configure(displaycolumns=("tilf", "lev", "dato", "sag", "side", "fil"))
         else:
             self.liste.configure(displaycolumns=("lev", "dato", "sag", "side", "fil"))
@@ -3335,10 +3347,13 @@ class FoelgeSoeg(tk.Toplevel):
 
     def sorter_efter(self, kol):
         """Klik på en overskrift: sortér efter den – klik igen for at vende retningen."""
+        if self.fane == "nye":                 # sortér de 20 nyeste – bliv i fanen
+            gammel, faldende = self.nye_sortering
+            self.nye_sortering = (kol, not faldende) if kol == gammel else (kol, kol in ("dato", "tilf"))
+            self.vis_resultater()
+            return
         if kol == "tilf":
             return
-        if self.fane == "nye":
-            self.vaelg_fane("alle")
         gammel, faldende = self.sortering
         self.sortering = (kol, not faldende) if kol == gammel else (kol, kol == "dato")
         self.app.ind["soeg_sortering"], self.app.ind["soeg_faldende"] = self.sortering
@@ -3346,13 +3361,13 @@ class FoelgeSoeg(tk.Toplevel):
         self.vis_resultater()
 
     def vis_pile(self):
-        kol, faldende = ("tilf", True) if self.fane == "nye" else self.sortering
+        kol, faldende = self.nye_sortering if self.fane == "nye" else self.sortering
         for k, t in self.overskrifter.items():
             self.liste.heading(k, text=t + ("  \u25bc" if faldende else "  \u25b2") if k == kol else t)
 
-    def sorteringsnoegle(self, r):
+    def sorteringsnoegle(self, r, kol=None):
         rel, p = r
-        kol = self.sortering[0]
+        kol = kol or self.sortering[0]
         dato = laes_dato_felt(p.get("dato", "")) or datetime.date.min
 
         def tal(t):
