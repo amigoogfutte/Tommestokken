@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.10.1"
+VERSION = "5.11"
 VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.11", "Højreklik på en seddel i Søg i følgesedler og vælg 'Find sedler der ligner': programmet sammenligner teksten med alle dine andre sedler, viser de 20 der ligner mest og gætter på leverandøren – godt til sedler hvor man ikke ved hvem de er fra."),
     ("5.10.1", "I fanen 'Sidste nye sedler' kan de 20 sedler nu sorteres efter dato, leverandør, sag osv. uden at man hopper tilbage til 'Alle sedler'. Klik på 'Kom ind' for at sortere efter nyeste igen."),
     ("5.10", "Højreklik på en seddel i Søg i følgesedler (både Alle sedler og Sidste nye sedler) og vælg 'Slet seddel': sedlens sider trækkes ud af PDF-filen. De slettede sider lægges i papirkurven som en lille PDF, så det kan fortrydes."),
     ("5.9", "Ny fane 'Sidste nye sedler' i Søg i følgesedler: viser de 20 sedler, der senest er kommet ind i arkivet. Menuen Følgesedler har også 'Sidste nye sedler…'."),
@@ -2816,6 +2817,44 @@ def ret_seddel(rod, d, rel, gammel, ny, maal):
         ryd_tomme_op(os.path.dirname(kilde), rod)     # tom Sag-mappe, måned og år slettes
 
 
+# ---------- find sedler der ligner ----------
+def seddel_ord(tekst):
+    """Ord og 'stempel-tal' (CVR/telefon = 8 cifre) fra en seddel – det der kendetegner leverandøren."""
+    t = (tekst or "").lower()
+    ud = re.findall(r"[a-zæøåéü]{3,}", t)
+    ud += ["#" + n for n in re.findall(r"(?<!\d)(\d{2} ?\d{2} ?\d{2} ?\d{2})(?!\d)", t)]
+    return [w.replace(" ", "") for w in ud]
+
+
+def lignende_sedler(maal_tekst, kandidater, antal=20):
+    """kandidater: [(noegle, tekst)]. Returnerer [(score 0-1, noegle)] – mest lig først (TF-IDF + cosinus)."""
+    import math
+    from collections import Counter
+    taelt = [(k, Counter(seddel_ord(t))) for k, t in kandidater]
+    df = Counter()
+    for _, c in taelt:
+        df.update(c.keys())
+    n = len(taelt) + 1
+
+    def vektor(c):
+        v = {w: (1 + math.log(f)) * math.log(n / (1 + df.get(w, 0))) for w, f in c.items()}
+        laengde = math.sqrt(sum(x * x for x in v.values())) or 1.0
+        return {w: x / laengde for w, x in v.items()}
+    mv = vektor(Counter(seddel_ord(maal_tekst)))
+    if not mv:
+        return []
+    ud = []
+    for k, c in taelt:
+        if not c:
+            continue
+        v = vektor(c)
+        score = sum(x * v.get(w, 0.0) for w, x in mv.items())
+        if score > 0.02:
+            ud.append((score, k))
+    ud.sort(key=lambda x: -x[0])
+    return ud[:antal]
+
+
 def slet_seddel(rod, d, rel, post):
     """Trækker én seddels sider ud af filen og retter registret. De slettede sider gemmes
     som en lille PDF i papirkurven, så det kan fortrydes. Returnerer stien til papirkurv-filen."""
@@ -3004,6 +3043,10 @@ class FoelgeSoeg(tk.Toplevel):
             k.pack(side="left")
             k.bind("<Button-1>", lambda e, n=noegle: self.vaelg_fane(n))
             self.fane_knapper[noegle] = k
+        k = tk.Label(fanebar, text="Ligner…", font=(SKRIFT, 11, "bold"), padx=18, pady=8, cursor="hand2")
+        k.bind("<Button-1>", lambda e: self.vaelg_fane("lignende"))
+        self.fane_knapper["lignende"] = k            # vises først, når man har søgt efter lignende
+        self.lignende_maal = None
         self.farv_faner()
 
         top = ttk.Frame(self, style="Panel.TFrame", padding=(18, 12))
@@ -3048,14 +3091,14 @@ class FoelgeSoeg(tk.Toplevel):
 
         ramme = ttk.Frame(self, padding=(12, 10))
         ramme.pack(side="left", fill="both", expand=True)
-        kol = ("tilf", "lev", "dato", "sag", "side", "fil")
+        kol = ("lig", "tilf", "lev", "dato", "sag", "side", "fil")
         self.liste = ttk.Treeview(ramme, columns=kol, show="headings", selectmode="browse")
-        self.overskrifter = {"tilf": "Kom ind", "lev": "Leverandør", "dato": "Dato", "sag": "Sag",
+        self.overskrifter = {"lig": "Ligner", "tilf": "Kom ind", "lev": "Leverandør", "dato": "Dato", "sag": "Sag",
                              "side": "Side", "fil": "Fil"}
         self.sortering = (app.ind.get("soeg_sortering", "dato"), app.ind.get("soeg_faldende", True))
         if self.sortering[0] == "tilf":
             self.sortering = ("dato", True)
-        for k, b in (("tilf", 120), ("lev", 170), ("dato", 95), ("sag", 75), ("side", 60), ("fil", 330)):
+        for k, b in (("lig", 70), ("tilf", 120), ("lev", 170), ("dato", 95), ("sag", 75), ("side", 60), ("fil", 330)):
             self.liste.heading(k, text=self.overskrifter[k], command=lambda k=k: self.sorter_efter(k))
             self.liste.column(k, width=b, anchor="w", stretch=(k == "fil"))
         stil = ttk.Style(self)
@@ -3260,7 +3303,7 @@ class FoelgeSoeg(tk.Toplevel):
                 k.config(bg=F["header"], fg=F["header_tekst"])
 
     def vaelg_fane(self, fane):
-        if fane == self.fane:
+        if fane == self.fane or (fane == "lignende" and not self.lignende_maal):
             return
         self.fane = fane
         self.farv_faner()
@@ -3275,7 +3318,79 @@ class FoelgeSoeg(tk.Toplevel):
             mtime = self.d["filer"].get(rel, {}).get("mtime", 0)
         return (p.get("tilfoejet") or 0, mtime, p.get("side", 0))
 
+    def find_lignende(self):
+        v = self.valgt()
+        if not v:
+            return
+        rel, p = v
+        if len(seddel_ord(p.get("tekst"))) < 5:
+            messagebox.showinfo("Find sedler der ligner", "Der er næsten ingen tekst gemt for denne seddel, "
+                                "så den kan ikke sammenlignes. Prøv 'Opdatér register'.", parent=self)
+            return
+        self.lignende_maal = (rel, p.get("side"), p.get("tekst", ""),
+                              " ".join(x for x in (p.get("lev") or "?", p.get("dato") or "") if x))
+        k = self.fane_knapper["lignende"]
+        k.config(text=f"Ligner: {self.lignende_maal[3]}  ✕")
+        if not k.winfo_ismapped():
+            k.pack(side="left")
+        k.bind("<Button-1>", self.klik_lignende_fane)
+        self.fane = None
+        self.vaelg_fane("lignende")
+
+    def klik_lignende_fane(self, e):
+        k = e.widget
+        if self.fane == "lignende" and e.x > k.winfo_width() - 30:      # klik på ✕ lukker fanen
+            k.pack_forget()
+            self.lignende_maal = None
+            self.fane = None
+            self.vaelg_fane("alle")
+        else:
+            self.vaelg_fane("lignende")
+
+    def vis_lignende(self):
+        rel0, side0, tekst0, navn0 = self.lignende_maal
+        self.liste.configure(displaycolumns=("lig", "lev", "dato", "sag", "side", "fil"))
+        for k, t in self.overskrifter.items():
+            self.liste.heading(k, text=t + "  \u25bc" if k == "lig" else t)
+        kandidater, opslag = [], {}
+        for i, (rel, p) in enumerate(self.poster()):
+            if rel == rel0 and p.get("side") == side0:
+                continue
+            kandidater.append((i, p.get("tekst", "")))
+            opslag[i] = (rel, p)
+        fund = lignende_sedler(tekst0, kandidater, 20)
+        self.liste.delete(*self.liste.get_children())
+        self.rækker = {}
+        self._vist = None
+        stemmer = {}
+        for i, (score, k) in enumerate(fund):
+            rel, p = opslag[k]
+            side = str(p["side"]) if p.get("sider", 1) == 1 else f"{p['side']}-{p['side'] + p['sider'] - 1}"
+            self.rækker[str(i)] = (rel, p)
+            self.liste.insert("", "end", iid=str(i), values=(f"{round(score * 100)} %", "", p.get("lev") or "?",
+                                                              p.get("dato") or "?", p.get("sag") or "–", side, rel))
+            lev = (p.get("lev") or "").strip()
+            if i < 10 and lev and not lev.lower().startswith("ukendt"):
+                stemmer[lev] = stemmer.get(lev, 0) + score
+        if not fund:
+            self.visning.saet(None, "Ingen sedler ligner")
+            self.status.config(text=f"Ingen andre sedler ligner '{navn0}'.", foreground="#b45309")
+            return
+        self.liste.selection_set("0")
+        if stemmer:
+            bedst = max(stemmer, key=stemmer.get)
+            andel = stemmer[bedst] / sum(stemmer.values())
+            sikker = "ret sikkert" if andel > 0.75 and fund[0][0] > 0.35 else "måske"
+            self.status.config(text=f"Bedste gæt på leverandør: {bedst} ({sikker}, {round(andel * 100)} % af de 10 "
+                                    f"mest lignende).  Brug 'Ret seddel' på din seddel for at sætte leverandøren.",
+                               foreground="#047857" if sikker == "ret sikkert" else "#b45309")
+        else:
+            self.status.config(text="De sedler der ligner, har heller ingen kendt leverandør.", foreground="#b45309")
+
     def vis_resultater(self):
+        if self.fane == "lignende" and self.lignende_maal:
+            self.vis_lignende()
+            return
         levs = sorted({p.get("lev") for _, p in self.poster() if p.get("lev")}, key=str.lower)
         self.lev_boks.config(values=["Alle"] + levs)
         aar = sorted({str(d.year) for d in (self.dato_for(r, p) for r, p in self.poster()) if d}, reverse=True)
@@ -3333,7 +3448,7 @@ class FoelgeSoeg(tk.Toplevel):
             self.rækker[iid] = (rel, p)
             tilf = p.get("tilfoejet")
             tilf = datetime.datetime.fromtimestamp(tilf).strftime("%d-%m %H:%M") if tilf else ""
-            self.liste.insert("", "end", iid=iid, values=(tilf, p.get("lev") or "?", p.get("dato") or "?",
+            self.liste.insert("", "end", iid=iid, values=("", tilf, p.get("lev") or "?", p.get("dato") or "?",
                                                           p.get("sag") or "–", side, rel))
         if nye:
             self.status.config(text=f"De {len(rækker)} sedler der senest er kommet ind i arkivet – nyeste øverst.",
@@ -3347,6 +3462,8 @@ class FoelgeSoeg(tk.Toplevel):
 
     def sorter_efter(self, kol):
         """Klik på en overskrift: sortér efter den – klik igen for at vende retningen."""
+        if self.fane == "lignende":
+            return
         if self.fane == "nye":                 # sortér de 20 nyeste – bliv i fanen
             gammel, faldende = self.nye_sortering
             self.nye_sortering = (kol, not faldende) if kol == gammel else (kol, kol in ("dato", "tilf"))
@@ -3456,6 +3573,8 @@ class FoelgeSoeg(tk.Toplevel):
         m.add_command(label="Åbn PDF", command=self.aabn)
         m.add_command(label="✎  Ret seddel…", command=self.ret)
         m.add_command(label="Vis i mappe", command=self.vis_i_mappe)
+        m.add_separator()
+        m.add_command(label="🔍  Find sedler der ligner…", command=self.find_lignende)
         m.add_separator()
         m.add_command(label="🗑  Slet seddel…", command=self.slet)
         try:
