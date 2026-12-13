@@ -78,11 +78,12 @@ PROGRAM_MAPPE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspat
 
 # ---------- om programmet ----------
 PROGRAM_NAVN = "Sagsarkiv - Tommestokken"
-VERSION = "5.7"
-VERSION_DATO = "05-12-2026"
+VERSION = "5.8"
+VERSION_DATO = "13-12-2026"
 LAVET_AF = "Jesper Fløjborg"
 FIRMA = "Tømrermester Mogens Knudsen A/S"
 VERSIONER = [
+    ("5.8", "Følgeseddel-registret opdateres nu automatisk i baggrunden, når programmet åbnes, og derefter hvert kvarter. Knappen 'Opdatér register' virker stadig."),
     ("5.7", "Ny knap 'Opdater' i menulinjen: programmet henter selv den nyeste version fra GitHub, viser hvad der er nyt og genstarter. Ved opstart tjekkes der én gang om dagen, om der er en ny version."),
     ("5.6", "Følgesedler med sagsnummer ligger nu direkte i måneden: År › måned › Sag 12345.pdf – ingen ekstra 'Sag 12345'-mappe. Gamle Sag-mapper flyttes automatisk op, og de tomme mapper slettes."),
     ("5.5.2", "Flyttes en følgeseddel eller fil til en anden dato (anden måned/sag), slettes de mapper der bliver tomme – også tomme måneds- og årsmapper ovenover."),
@@ -2836,12 +2837,69 @@ def reparer_datoer(rod, d, laes_igen=False, fremskridt=None):
     return udfyldt, mangler
 
 
+# ---------- automatisk opdatering af følgeseddel-registret ----------
+REGISTER_LAAS = threading.Lock()      # kun én opdatering af registret ad gangen
+AUTO_REGISTER_MS = 15 * 60 * 1000     # hvert kvarter
+
+
+def filer_i_foelgemappe(rod):
+    typer = BILLEDTYPER + DOKUMENTTYPER
+    for mappe, mapper, filer in os.walk(rod):
+        for n in filer:
+            if n.lower().endswith(typer) and not n.endswith(".tmp"):
+                yield os.path.join(mappe, n)
+
+
+def opdater_register_baggrund(rod, levs, ign, cifre, stop=lambda: False):
+    """Læser nye/ændrede filer i følgeseddel-mappen ind i registret uden at blokere programmet.
+    Den langsomme læsning sker uden at holde registret åbent; til sidst flettes resultatet
+    ind i den nyeste udgave af registret. Returnerer (antal nye, antal fjernet, antal i alt)."""
+    d = laes_indeks(rod)
+    alle = list(filer_i_foelgemappe(rod))
+    mangler = []
+    for sti in alle:
+        post = d["filer"].get(rel_sti(rod, sti))
+        try:
+            if not post or abs(post["mtime"] - os.stat(sti).st_mtime) > 1:
+                mangler.append(sti)
+        except OSError:
+            pass
+    nye = {"filer": {}}
+    for sti in mangler:
+        if stop():
+            break
+        try:
+            poster = analyser_fil(sti, levs, ign, cifre, sag_fra_mappenavn(sti))
+            registrer_fil(rod, nye, sti, poster)
+        except Exception as e:
+            log_fejl(f"Auto-register {sti}: {e}")
+    # flet ind i det nyeste register (andre vinduer kan have gemt imens)
+    d = laes_indeks(rod)
+    findes = {rel_sti(rod, s) for s in filer_i_foelgemappe(rod)}
+    fjernet = 0
+    for r in list(d["filer"]):
+        if r not in findes:
+            del d["filer"][r]
+            fjernet += 1
+    for r, info in nye["filer"].items():
+        if r in findes:
+            d["filer"][r] = info
+    try:
+        reparer_datoer(rod, d)       # hurtig: datoer ud fra den gemte tekst
+    except Exception as e:
+        log_fejl(f"Auto-register datoer: {e}")
+    if nye["filer"] or fjernet:
+        gem_indeks(rod, d)
+    return len(nye["filer"]), fjernet, len(d["filer"])
+
+
 class FoelgeSoeg(tk.Toplevel):
     """Søg i følgesedlerne – også de enkelte sedler inde i en samlet sags-PDF."""
 
     def __init__(self, app, rod):
         super().__init__(app)
         self.app, self.rod = app, rod
+        app.foelge_soeg_vinduer = [v for v in getattr(app, "foelge_soeg_vinduer", []) if v.winfo_exists()] + [self]
         F = FARVE
         self.configure(bg=F["bg"])
         self.title("Søg i følgesedler")
@@ -3041,6 +3099,27 @@ class FoelgeSoeg(tk.Toplevel):
             messagebox.showwarning("Nogle filer kunne ikke flyttes", "\n".join(fejl[:10]), parent=self)
 
     def opdater_register(self):
+        if not REGISTER_LAAS.acquire(blocking=False):
+            self.status.config(text="Registret opdateres allerede i baggrunden – listen opdateres selv, "
+                                    "når det er færdigt.", foreground=FARVE["daempet"])
+            return
+        try:
+            self.d = laes_indeks(self.rod)        # nyeste udgave (kan være opdateret i baggrunden)
+            self._opdater_register()
+        finally:
+            REGISTER_LAAS.release()
+
+    def genindlaes(self):
+        """Kaldes når baggrundsopdateringen har ændret registret."""
+        try:
+            if not self.winfo_exists():
+                return
+            self.d = laes_indeks(self.rod)
+            self.vis_resultater()
+        except Exception as e:
+            log_fejl(f"Genindlæs register: {e}")
+
+    def _opdater_register(self):
         mangler = self.filer_der_mangler()
         findes = {rel_sti(self.rod, s) for s in self.alle_filer()}
         for r in list(self.d["filer"]):
@@ -5446,6 +5525,48 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.luk)
         self.after(1500, self.ret_maaneder_i_faste)
         self.after(6000, self.tjek_opdatering_stille)
+        self.after(3000, self.auto_register)
+
+    # ---------- automatisk følgeseddel-register ----------
+    def auto_register(self):
+        """Opdaterer følgeseddel-registret i baggrunden ved start og derefter hvert kvarter."""
+        self.after(AUTO_REGISTER_MS, self.auto_register)
+        rod = self.ind.get("foelge_mappe", "")
+        if not rod or not os.path.isdir(rod):
+            return                                    # ingen mappe valgt endnu – spørg ikke
+        if not REGISTER_LAAS.acquire(blocking=False):
+            return                                    # er allerede i gang
+        levs = list(self.ind.get("leverandoerer", []))
+        ign = list(self.ind.get("lev_ignorer", []))
+        cifre = int(self.ind.get("sag_cifre", 5))
+
+        def arbejd():
+            try:
+                nye, fjernet, i_alt = opdater_register_baggrund(rod, levs, ign, cifre)
+            except Exception as e:
+                log_fejl(f"Auto-register: {e}")
+                return
+            finally:
+                REGISTER_LAAS.release()
+            try:
+                self.after(0, self._auto_register_faerdig, nye, fjernet, i_alt)
+            except Exception:
+                pass                                  # programmet er lukket imens
+
+        threading.Thread(target=arbejd, daemon=True).start()
+
+    def _auto_register_faerdig(self, nye, fjernet, i_alt):
+        if not (nye or fjernet):
+            return
+        kl = datetime.datetime.now().strftime("%H:%M")
+        dele = []
+        if nye:
+            dele.append(f"{nye} ny(e)/ændrede")
+        if fjernet:
+            dele.append(f"{fjernet} fjernet")
+        self.status.config(text=f"✓ Følgeseddel-registret er opdateret kl. {kl} ({', '.join(dele)} – {i_alt} filer i alt).")
+        for v in getattr(self, "foelge_soeg_vinduer", []):
+            v.genindlaes()
 
     # ---------- opdatering ----------
     def tjek_opdatering_stille(self):
